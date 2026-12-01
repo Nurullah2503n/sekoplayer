@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -43,6 +45,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -71,6 +74,7 @@ const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like 
 const val ALL = "Tümü"
 const val FAV = "★ Favoriler"
 const val MAX_RETRY = 6
+const val DEFAULT_LIST = "https://iptv-org.github.io/iptv/countries/tr.m3u"
 
 data class Channel(
     val name: String,
@@ -118,6 +122,11 @@ object Store {
 
     fun setSources(c: Context, l: List<String>) {
         prefs(c).edit().putString("sources", JSONArray(l).toString()).apply()
+    }
+
+    fun seeded(c: Context): Boolean = prefs(c).getBoolean("seeded", false)
+    fun setSeeded(c: Context) {
+        prefs(c).edit().putBoolean("seeded", true).apply()
     }
 
     fun last(c: Context): String = prefs(c).getString("last", "") ?: ""
@@ -298,6 +307,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                 all.distinctBy { it.url }.filter { it.url !in existing }
             }
             if (isList) {
+                if (u == DEFAULT_LIST) Store.setSeeded(ctx)
                 Store.setSources(ctx, (Store.sources(ctx) + u).distinct())
                 sourceCount = Store.sources(ctx).size
             }
@@ -354,6 +364,11 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
         }
     }
 
+    // İlk açılışta varsayılan listeyi otomatik ekle (başarılı olana kadar her açılışta dener)
+    LaunchedEffect(Unit) {
+        if (!Store.seeded(ctx) && channels.isEmpty()) submit("", DEFAULT_LIST)
+    }
+
     val s = session
     if (s != null) {
         PlayerScreen(
@@ -389,7 +404,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                 if (channels.isEmpty()) {
                     Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                         Text(
-                            "Henüz kanal yok.\n\"+ M3U8 Ekle\" ile bir yayın adresi ya da kanal listesi (.m3u / .m3u8) ekleyin.",
+                            if (busy) "Kanal listesi yükleniyor…" else "Henüz kanal yok.\n\"+ M3U8 Ekle\" ile bir yayın adresi ya da kanal listesi (.m3u / .m3u8) ekleyin.",
                             color = Color.Gray
                         )
                     }
@@ -514,6 +529,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                         persist()
                         Store.setSources(ctx, emptyList())
                         sourceCount = 0
+                        Store.setSeeded(ctx)
                         group = ALL
                         confirmClear = false
                     }) { Text("Sil") }
@@ -578,6 +594,41 @@ fun ChannelCard(ch: Channel, onClick: () -> Unit, onFav: () -> Unit, onDelete: (
     }
 }
 
+fun digitOf(k: Key): Int = when (k) {
+    Key.Zero, Key.NumPad0 -> 0
+    Key.One, Key.NumPad1 -> 1
+    Key.Two, Key.NumPad2 -> 2
+    Key.Three, Key.NumPad3 -> 3
+    Key.Four, Key.NumPad4 -> 4
+    Key.Five, Key.NumPad5 -> 5
+    Key.Six, Key.NumPad6 -> 6
+    Key.Seven, Key.NumPad7 -> 7
+    Key.Eight, Key.NumPad8 -> 8
+    Key.Nine, Key.NumPad9 -> 9
+    else -> -1
+}
+
+@Composable
+fun PanelRow(num: Int, ch: Channel, current: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Card(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .onFocusChanged { focused = it.hasFocus },
+        shape = RoundedCornerShape(10.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (current) MaterialTheme.colorScheme.primaryContainer else Color(0xFF1E1E2B)
+        ),
+        border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
+    ) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("$num", color = Color.Gray, modifier = Modifier.width(44.dp))
+            Text(ch.name, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White)
+        }
+    }
+}
+
 @Composable
 fun PlayerScreen(
     list: List<Channel>,
@@ -594,11 +645,14 @@ fun PlayerScreen(
     var status by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(false) }
     var overlay by remember { mutableStateOf(true) }
+    var panel by remember { mutableStateOf(false) }
+    var numBuf by remember { mutableStateOf("") }
     val pvRef = remember { arrayOfNulls<PlayerView>(1) }
     val boxFocused = remember { booleanArrayOf(false) }
     val errCount = remember { intArrayOf(0) }
     val currentUrl = rememberUpdatedState(channel.url)
     val focus = remember { FocusRequester() }
+    val panelFocus = remember { FocusRequester() }
 
     val exo = remember {
         val http = DefaultHttpDataSource.Factory()
@@ -669,6 +723,16 @@ fun PlayerScreen(
         pvRef[0]?.showController()
     }
 
+    // Kumandadan rakam girişi: son tuştan 1,8 sn sonra o numaralı kanala geç
+    LaunchedEffect(numBuf) {
+        if (numBuf.isNotEmpty()) {
+            delay(1800)
+            val n = numBuf.toIntOrNull()
+            if (n != null && n in 1..list.size) index = n - 1
+            numBuf = ""
+        }
+    }
+
     // Uygulama arka plana gidince yayını duraklat
     DisposableEffect(Unit) {
         val owner = ctx as? ComponentActivity
@@ -691,41 +755,50 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        try { focus.requestFocus() } catch (_: Exception) { }
-    }
-    LaunchedEffect(overlay) {
-        if (!overlay) {
+    // Odak: panel açıkken panelde, kapalıyken oynatıcı kutusunda
+    LaunchedEffect(panel, overlay) {
+        if (panel) {
+            pvRef[0]?.hideController()
+            delay(120)
+            try { panelFocus.requestFocus() } catch (_: Exception) { }
+        } else {
             try { focus.requestFocus() } catch (_: Exception) { }
         }
     }
 
-    BackHandler { onBack() }
+    BackHandler { if (panel) panel = false else onBack() }
 
     Box(
         Modifier.fillMaxSize().background(Color.Black)
             .onPreviewKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) {
-                    false
-                } else {
-                    when (ev.key) {
-                        Key.ChannelUp -> { step(1); true }
-                        Key.ChannelDown -> { step(-1); true }
-                        Key.DirectionUp -> if (boxFocused[0] && !overlay) { step(-1); true } else false
-                        Key.DirectionDown -> if (boxFocused[0] && !overlay) { step(1); true } else false
-                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter ->
-                            if (boxFocused[0]) {
-                                val pv = pvRef[0]
-                                if (pv != null && pv.isControllerFullyVisible) pv.hideController()
-                                else pv?.showController()
-                                true
-                            } else false
-                        Key.MediaPlayPause -> {
-                            if (exo.isPlaying) exo.pause() else exo.play()
-                            true
-                        }
-                        else -> false
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (panel) return@onPreviewKeyEvent false
+                val d = digitOf(ev.key)
+                if (d >= 0) {
+                    if (numBuf.length < 4) numBuf += d.toString()
+                    return@onPreviewKeyEvent true
+                }
+                when (ev.key) {
+                    Key.ChannelUp, Key.MediaNext, Key.PageUp -> { step(1); true }
+                    Key.ChannelDown, Key.MediaPrevious, Key.PageDown -> { step(-1); true }
+                    Key.Menu -> { panel = true; true }
+                    Key.MediaPlayPause -> {
+                        if (exo.isPlaying) exo.pause() else exo.play()
+                        true
                     }
+                    Key.MediaPlay -> { exo.play(); true }
+                    Key.MediaPause -> { exo.pause(); true }
+                    Key.DirectionUp -> if (boxFocused[0]) { step(1); true } else false
+                    Key.DirectionDown -> if (boxFocused[0]) { step(-1); true } else false
+                    Key.DirectionLeft -> if (boxFocused[0]) { panel = true; true } else false
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter ->
+                        if (boxFocused[0]) {
+                            val pv = pvRef[0]
+                            if (pv != null && pv.isControllerFullyVisible) pv.hideController()
+                            else pv?.showController()
+                            true
+                        } else false
+                    else -> false
                 }
             }
             .onFocusChanged { boxFocused[0] = it.isFocused }
@@ -747,7 +820,7 @@ fun PlayerScreen(
                 }
             }
         )
-        if (overlay) {
+        if (overlay && !panel) {
             Row(
                 Modifier.fillMaxWidth().background(Color(0x99000000)).padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -760,12 +833,13 @@ fun PlayerScreen(
                     )
                     if (list.size > 1) {
                         Text(
-                            "${idx + 1} / ${list.size}", color = Color.LightGray,
+                            "Kanal ${idx + 1} / ${list.size}", color = Color.LightGray,
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
                 }
                 if (list.size > 1) {
+                    TextButton(onClick = { panel = true }) { Text("☰") }
                     TextButton(onClick = { step(-1) }) { Text("⏮") }
                     TextButton(onClick = { step(1) }) { Text("⏭") }
                 }
@@ -776,6 +850,13 @@ fun PlayerScreen(
                         else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                 }) { Text("⟳") }
             }
+        }
+        if (numBuf.isNotEmpty()) {
+            Text(
+                numBuf, color = Color.White, fontSize = 48.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopEnd).padding(32.dp)
+                    .background(Color(0xAA000000)).padding(horizontal = 20.dp, vertical = 8.dp)
+            )
         }
         status?.let {
             Column(
@@ -791,6 +872,29 @@ fun PlayerScreen(
                         status = null
                         load(false)
                     }) { Text("Tekrar dene") }
+                }
+            }
+        }
+        if (panel) {
+            val listState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, idx - 2))
+            Column(
+                Modifier.align(Alignment.CenterStart).fillMaxHeight().width(340.dp)
+                    .background(Color(0xE6101018))
+            ) {
+                Text(
+                    "Kanallar", color = Color.White, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(16.dp)
+                )
+                LazyColumn(state = listState) {
+                    itemsIndexed(list) { i, ch ->
+                        PanelRow(
+                            num = i + 1,
+                            ch = ch,
+                            current = i == idx,
+                            modifier = if (i == idx) Modifier.focusRequester(panelFocus) else Modifier,
+                            onClick = { index = i; panel = false }
+                        )
+                    }
                 }
             }
         }
