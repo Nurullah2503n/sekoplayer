@@ -84,7 +84,7 @@ const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like 
 const val ALL = "Tümü"
 const val FAV = "★ Favoriler"
 const val MAX_RETRY = 6
-const val DEFAULT_LIST = "https://iptv-org.github.io/iptv/countries/tr.m3u"
+const val DEFAULT_LIST = "https://nk-list.serkangoldmusic.workers.dev/"
 
 data class Channel(
     val name: String,
