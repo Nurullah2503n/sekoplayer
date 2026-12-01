@@ -1,0 +1,798 @@
+@file:OptIn(
+    androidx.media3.common.util.UnstableApi::class,
+    androidx.compose.material3.ExperimentalMaterial3Api::class
+)
+
+package com.seko.player
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Bundle
+import android.view.View
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+const val ALL = "Tümü"
+const val FAV = "★ Favoriler"
+const val MAX_RETRY = 6
+
+data class Channel(
+    val name: String,
+    val url: String,
+    val group: String = "",
+    val fav: Boolean = false,
+    val logo: String = "",
+    val source: String = ""
+)
+
+/** Kanalları ve ayarları cihazda saklar. */
+object Store {
+    private fun prefs(c: Context) = c.getSharedPreferences("seko", Context.MODE_PRIVATE)
+
+    fun load(c: Context): List<Channel> = try {
+        val arr = JSONArray(prefs(c).getString("channels", "[]"))
+        (0 until arr.length()).map {
+            val o = arr.getJSONObject(it)
+            Channel(
+                o.getString("name"), o.getString("url"), o.optString("group"),
+                o.optBoolean("fav"), o.optString("logo"), o.optString("source")
+            )
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    fun save(c: Context, list: List<Channel>) {
+        val arr = JSONArray()
+        list.forEach {
+            arr.put(
+                JSONObject().put("name", it.name).put("url", it.url).put("group", it.group)
+                    .put("fav", it.fav).put("logo", it.logo).put("source", it.source)
+            )
+        }
+        prefs(c).edit().putString("channels", arr.toString()).apply()
+    }
+
+    fun sources(c: Context): List<String> = try {
+        val a = JSONArray(prefs(c).getString("sources", "[]"))
+        (0 until a.length()).map { a.getString(it) }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    fun setSources(c: Context, l: List<String>) {
+        prefs(c).edit().putString("sources", JSONArray(l).toString()).apply()
+    }
+
+    fun last(c: Context): String = prefs(c).getString("last", "") ?: ""
+    fun setLast(c: Context, u: String) {
+        prefs(c).edit().putString("last", u).apply()
+    }
+}
+
+/** M3U (kanal listesi) ayrıştırıcı. */
+object M3u {
+    private val groupRe = Regex("group-title=\"([^\"]*)\"")
+    private val logoRe = Regex("tvg-logo=\"([^\"]*)\"")
+
+    /** Tek bir HLS yayınının kendisi mi (kanal listesi değil)? */
+    fun isHls(text: String) =
+        text.contains("#EXT-X-STREAM-INF") || text.contains("#EXT-X-TARGETDURATION")
+
+    private fun titleOf(line: String): String {
+        var inQuote = false
+        for (i in line.indices) {
+            val ch = line[i]
+            if (ch == '"') inQuote = !inQuote
+            else if (ch == ',' && !inQuote) return line.substring(i + 1).trim()
+        }
+        return ""
+    }
+
+    fun parse(text: String, source: String = ""): List<Channel> {
+        val out = mutableListOf<Channel>()
+        var name: String? = null
+        var group = ""
+        var logo = ""
+        for (raw in text.lineSequence()) {
+            val line = raw.trim()
+            if (line.startsWith("#EXTINF")) {
+                name = titleOf(line)
+                group = groupRe.find(line)?.groupValues?.get(1) ?: ""
+                logo = logoRe.find(line)?.groupValues?.get(1) ?: ""
+            } else if (line.startsWith("#EXTGRP:")) {
+                if (group.isBlank()) group = line.substringAfter(":").trim()
+            } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                if (line.startsWith("http") || line.startsWith("rtsp")) {
+                    val n = name?.takeIf { it.isNotBlank() }
+                        ?: line.substringAfterLast('/').substringBefore('?')
+                    out += Channel(n, line, group.trim(), false, logo, source)
+                }
+                name = null
+                group = ""
+                logo = ""
+            }
+        }
+        return out
+    }
+}
+
+suspend fun fetchText(url: String): String = withContext(Dispatchers.IO) {
+    val c = URL(url).openConnection() as HttpURLConnection
+    c.connectTimeout = 15000
+    c.readTimeout = 20000
+    c.instanceFollowRedirects = true
+    c.setRequestProperty("User-Agent", UA)
+    try {
+        c.inputStream.bufferedReader().use { r ->
+            val buf = CharArray(8192)
+            val sb = StringBuilder()
+            while (sb.length < 6_000_000) {
+                val n = r.read(buf)
+                if (n < 0) break
+                sb.append(buf, 0, n)
+            }
+            sb.toString()
+        }
+    } finally {
+        c.disconnect()
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    private var incoming by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        incoming = intent?.dataString
+        setContent {
+            val scheme = darkColorScheme(
+                primary = Color(0xFF9D8CFF),
+                onPrimary = Color(0xFF1A1030),
+                primaryContainer = Color(0xFF3A2F7A),
+                onPrimaryContainer = Color.White,
+                background = Color(0xFF0F0F17),
+                surface = Color(0xFF14141D),
+                surfaceVariant = Color(0xFF1E1E2B)
+            )
+            MaterialTheme(colorScheme = scheme) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    SekoApp(incoming) { incoming = null }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        incoming = intent.dataString
+    }
+}
+
+@Composable
+fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val channels = remember { mutableStateListOf<Channel>().also { it.addAll(Store.load(ctx)) } }
+    var session by remember { mutableStateOf<Pair<List<Channel>, Int>?>(null) }
+    var showAdd by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var group by remember { mutableStateOf(ALL) }
+    var last by remember { mutableStateOf(Store.last(ctx)) }
+    var sourceCount by remember { mutableStateOf(Store.sources(ctx).size) }
+
+    fun persist() = Store.save(ctx, channels.toList())
+    fun toast(s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
+
+    val visible by remember {
+        derivedStateOf {
+            channels.filter { ch ->
+                (group == ALL || (group == FAV && ch.fav) || ch.group == group) &&
+                    (query.isBlank() || ch.name.contains(query, true) || ch.group.contains(query, true))
+            }.sortedByDescending { it.fav }
+        }
+    }
+    val groups by remember {
+        derivedStateOf { channels.map { it.group }.filter { it.isNotBlank() }.distinct().sorted() }
+    }
+
+    LaunchedEffect(incoming) {
+        incoming?.let {
+            val n = it.substringAfterLast('/').substringBefore('?').ifBlank { "Bağlantı" }
+            session = listOf(Channel(n, it)) to 0
+            onConsumed()
+        }
+    }
+
+    fun play(ch: Channel) {
+        val lst = if (visible.any { it.url == ch.url }) visible else listOf(ch)
+        session = lst to lst.indexOfFirst { it.url == ch.url }.coerceAtLeast(0)
+    }
+
+    fun submit(name: String, rawUrl: String) {
+        val u = rawUrl.trim()
+        if (!(u.startsWith("http://") || u.startsWith("https://") || u.startsWith("rtsp://"))) {
+            toast("Geçerli bir http(s):// bağlantısı girin")
+            return
+        }
+        scope.launch {
+            busy = true
+            val defaultName = u.substringAfterLast('/').substringBefore('?').ifBlank { u }
+            val existing = channels.map { it.url }.toHashSet()
+            var isList = false
+            val toAdd = withContext(Dispatchers.Default) {
+                var found: List<Channel>? = null
+                val directMedia = Regex("\\.(ts|mp4|mkv|mpd|mp3|aac)(\\?.*)?$", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(u)
+                if (u.startsWith("http") && !directMedia) {
+                    try {
+                        val text = fetchText(u)
+                        if (text.contains("#EXTINF") && !M3u.isHls(text)) {
+                            val l = M3u.parse(text, u)
+                            if (l.isNotEmpty()) found = l
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                isList = found != null
+                val all = found ?: listOf(Channel(name.trim().ifBlank { defaultName }, u))
+                all.distinctBy { it.url }.filter { it.url !in existing }
+            }
+            if (isList) {
+                Store.setSources(ctx, (Store.sources(ctx) + u).distinct())
+                sourceCount = Store.sources(ctx).size
+            }
+            if (toAdd.isNotEmpty()) {
+                channels.addAll(toAdd)
+                val snapshot = channels.toList()
+                withContext(Dispatchers.IO) { Store.save(ctx, snapshot) }
+            }
+            toast(if (toAdd.isNotEmpty()) "${toAdd.size} kanal eklendi" else "Zaten ekli")
+            busy = false
+            showAdd = false
+        }
+    }
+
+    fun refresh() {
+        val srcs = Store.sources(ctx)
+        if (srcs.isEmpty()) {
+            toast("Yenilenecek kayıtlı liste yok")
+            return
+        }
+        scope.launch {
+            refreshing = true
+            var ok = 0
+            var fail = 0
+            var added = 0
+            for (s in srcs) {
+                try {
+                    val text = fetchText(s)
+                    val parsed = withContext(Dispatchers.Default) { M3u.parse(text, s) }
+                    if (parsed.isEmpty()) {
+                        fail++
+                    } else {
+                        val old = channels.filter { it.source == s }
+                        val favs = old.filter { it.fav }.map { it.url }.toHashSet()
+                        val oldUrls = old.map { it.url }.toHashSet()
+                        val merged = parsed.distinctBy { it.url }
+                            .map { if (it.url in favs) it.copy(fav = true) else it }
+                        added += merged.count { it.url !in oldUrls }
+                        val rest = channels.filter { it.source != s }
+                        val restUrls = rest.map { it.url }.toHashSet()
+                        val newList = rest + merged.filter { it.url !in restUrls }
+                        channels.clear()
+                        channels.addAll(newList)
+                        ok++
+                    }
+                } catch (e: Exception) {
+                    fail++
+                }
+            }
+            val snapshot = channels.toList()
+            withContext(Dispatchers.IO) { Store.save(ctx, snapshot) }
+            toast("$ok liste yenilendi, $added yeni kanal" + if (fail > 0) ", $fail başarısız" else "")
+            refreshing = false
+        }
+    }
+
+    val s = session
+    if (s != null) {
+        PlayerScreen(
+            list = s.first,
+            startIndex = s.second,
+            onBack = { session = null },
+            onPlayed = { Store.setLast(ctx, it.url); last = it.url }
+        )
+    } else {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = {
+                TopAppBar(
+                    title = { Text("Seko Player", fontWeight = FontWeight.Bold) },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    ),
+                    actions = {
+                        if (sourceCount > 0) {
+                            TextButton(enabled = !refreshing, onClick = { refresh() }) { Text("Yenile") }
+                        }
+                        if (channels.isNotEmpty()) {
+                            TextButton(onClick = { confirmClear = true }) { Text("Temizle") }
+                        }
+                    }
+                )
+            },
+            floatingActionButton = {
+                ExtendedFloatingActionButton(onClick = { showAdd = true }) { Text("+ M3U8 Ekle") }
+            }
+        ) { pad ->
+            Column(Modifier.padding(pad).fillMaxSize()) {
+                if (channels.isEmpty()) {
+                    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            "Henüz kanal yok.\n\"+ M3U8 Ekle\" ile bir yayın adresi ya da kanal listesi (.m3u / .m3u8) ekleyin.",
+                            color = Color.Gray
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("Kanal ara") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item {
+                            FilterChip(selected = group == ALL, onClick = { group = ALL }, label = { Text(ALL) })
+                        }
+                        if (channels.any { it.fav }) {
+                            item {
+                                FilterChip(selected = group == FAV, onClick = { group = FAV }, label = { Text(FAV) })
+                            }
+                        }
+                        items(groups) { g ->
+                            FilterChip(selected = group == g, onClick = { group = g }, label = { Text(g) })
+                        }
+                    }
+                    if (refreshing) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
+                    }
+                    val lastCh = if (query.isBlank()) channels.firstOrNull { it.url == last } else null
+                    if (lastCh != null) {
+                        Card(
+                            onClick = { play(lastCh) },
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                            )
+                        ) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("▶", style = MaterialTheme.typography.titleLarge)
+                                Spacer(Modifier.width(12.dp))
+                                Column {
+                                    Text("Son izlenen", style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        lastCh.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(visible, key = { it.url }) { ch ->
+                            ChannelCard(
+                                ch = ch,
+                                onClick = { play(ch) },
+                                onFav = {
+                                    val i = channels.indexOfFirst { it.url == ch.url }
+                                    if (i >= 0) {
+                                        channels[i] = ch.copy(fav = !ch.fav)
+                                        persist()
+                                    }
+                                },
+                                onDelete = {
+                                    channels.removeAll { it.url == ch.url }
+                                    persist()
+                                }
+                            )
+                        }
+                        item { Spacer(Modifier.height(88.dp)) }
+                    }
+                }
+            }
+        }
+
+        if (showAdd) {
+            var name by remember { mutableStateOf("") }
+            var url by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { if (!busy) showAdd = false },
+                title = { Text("Yayın / liste ekle") },
+                text = {
+                    Column {
+                        OutlinedTextField(
+                            value = url, onValueChange = { url = it },
+                            label = { Text("M3U8 / M3U / yayın bağlantısı") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = name, onValueChange = { name = it },
+                            label = { Text("Ad (isteğe bağlı)") }, singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Kanal listesi (çok kanallı .m3u) girerseniz içindeki tüm kanallar eklenir ve liste adresi \"Yenile\" için kaydedilir.",
+                            style = MaterialTheme.typography.bodySmall, color = Color.Gray
+                        )
+                    }
+                },
+                confirmButton = {
+                    if (busy) CircularProgressIndicator(Modifier.padding(8.dp))
+                    else TextButton(onClick = { submit(name, url) }) { Text("Ekle") }
+                },
+                dismissButton = {
+                    TextButton(enabled = !busy, onClick = { showAdd = false }) { Text("Vazgeç") }
+                }
+            )
+        }
+
+        if (confirmClear) {
+            AlertDialog(
+                onDismissRequest = { confirmClear = false },
+                title = { Text("Tüm kanallar silinsin mi?") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        channels.clear()
+                        persist()
+                        Store.setSources(ctx, emptyList())
+                        sourceCount = 0
+                        group = ALL
+                        confirmClear = false
+                    }) { Text("Sil") }
+                },
+                dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Vazgeç") } }
+            )
+        }
+    }
+}
+
+@Composable
+fun Logo(ch: Channel) {
+    var ok by remember(ch.logo) { mutableStateOf(false) }
+    Box(
+        Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF2B2B3D)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (!ok) {
+            Text(
+                ch.name.trim().take(1).uppercase(),
+                fontWeight = FontWeight.Bold, color = Color.White
+            )
+        }
+        if (ch.logo.startsWith("http")) {
+            AsyncImage(
+                model = ch.logo,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().padding(4.dp),
+                onSuccess = { ok = true }
+            )
+        }
+    }
+}
+
+@Composable
+fun ChannelCard(ch: Channel, onClick: () -> Unit, onFav: () -> Unit, onDelete: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .onFocusChanged { focused = it.hasFocus },
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
+    ) {
+        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Logo(ch)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(ch.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (ch.group.isNotBlank()) ch.group else ch.url,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = Color.Gray, style = MaterialTheme.typography.bodySmall
+                )
+            }
+            TextButton(onClick = onFav) { Text(if (ch.fav) "★" else "☆") }
+            TextButton(onClick = onDelete) { Text("✕") }
+        }
+    }
+}
+
+@Composable
+fun PlayerScreen(
+    list: List<Channel>,
+    startIndex: Int,
+    onBack: () -> Unit,
+    onPlayed: (Channel) -> Unit
+) {
+    val ctx = LocalContext.current
+    val activity = ctx as? Activity
+    val scope = rememberCoroutineScope()
+    var index by remember { mutableStateOf(startIndex) }
+    val idx = index.coerceIn(0, list.lastIndex)
+    val channel = list[idx]
+    var status by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var overlay by remember { mutableStateOf(true) }
+    val pvRef = remember { arrayOfNulls<PlayerView>(1) }
+    val boxFocused = remember { booleanArrayOf(false) }
+    val errCount = remember { intArrayOf(0) }
+    val currentUrl = rememberUpdatedState(channel.url)
+    val focus = remember { FocusRequester() }
+
+    val exo = remember {
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent(UA)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(20000)
+        ExoPlayer.Builder(ctx)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(ctx).setDataSourceFactory(http))
+            .build()
+    }
+
+    fun load(forceHls: Boolean) {
+        val b = MediaItem.Builder().setUri(currentUrl.value)
+        if (forceHls) b.setMimeType(MimeTypes.APPLICATION_M3U8)
+        exo.setMediaItem(b.build())
+        exo.prepare()
+        exo.playWhenReady = true
+    }
+
+    fun step(d: Int) {
+        if (list.size > 1) index = (idx + d + list.size) % list.size
+    }
+
+    DisposableEffect(exo) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(e: PlaybackException) {
+                errCount[0]++
+                val n = errCount[0]
+                if (n > MAX_RETRY) {
+                    status = "Yayın açılamadı (${e.errorCodeName})"
+                    failed = true
+                    return
+                }
+                status = "Yeniden deneniyor ($n/$MAX_RETRY)…"
+                val hls = n % 2 == 1
+                if (n == 1) {
+                    load(true)
+                } else {
+                    scope.launch {
+                        delay(2500)
+                        load(hls)
+                    }
+                }
+            }
+
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) {
+                    errCount[0] = 0
+                    status = null
+                    failed = false
+                }
+            }
+        }
+        exo.addListener(listener)
+        onDispose {
+            exo.removeListener(listener)
+            exo.release()
+        }
+    }
+
+    LaunchedEffect(channel.url) {
+        errCount[0] = 0
+        failed = false
+        status = null
+        load(false)
+        onPlayed(channel)
+        pvRef[0]?.showController()
+    }
+
+    // Uygulama arka plana gidince yayını duraklat
+    DisposableEffect(Unit) {
+        val owner = ctx as? ComponentActivity
+        val obs = LifecycleEventObserver { _, ev ->
+            if (ev == Lifecycle.Event.ON_STOP) exo.pause()
+            else if (ev == Lifecycle.Event.ON_START) exo.play()
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
+    }
+
+    DisposableEffect(Unit) {
+        val w = activity?.window
+        val c = w?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        c?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        c?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            c?.show(WindowInsetsCompat.Type.systemBars())
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        try { focus.requestFocus() } catch (_: Exception) { }
+    }
+    LaunchedEffect(overlay) {
+        if (!overlay) {
+            try { focus.requestFocus() } catch (_: Exception) { }
+        }
+    }
+
+    BackHandler { onBack() }
+
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) {
+                    false
+                } else {
+                    when (ev.key) {
+                        Key.ChannelUp -> { step(1); true }
+                        Key.ChannelDown -> { step(-1); true }
+                        Key.DirectionUp -> if (boxFocused[0] && !overlay) { step(-1); true } else false
+                        Key.DirectionDown -> if (boxFocused[0] && !overlay) { step(1); true } else false
+                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter ->
+                            if (boxFocused[0]) {
+                                val pv = pvRef[0]
+                                if (pv != null && pv.isControllerFullyVisible) pv.hideController()
+                                else pv?.showController()
+                                true
+                            } else false
+                        Key.MediaPlayPause -> {
+                            if (exo.isPlaying) exo.pause() else exo.play()
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            }
+            .onFocusChanged { boxFocused[0] = it.isFocused }
+            .focusRequester(focus)
+            .focusable()
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { c ->
+                PlayerView(c).apply {
+                    player = exo
+                    useController = true
+                    keepScreenOn = true
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
+                    setControllerVisibilityListener(
+                        PlayerView.ControllerVisibilityListener { v -> overlay = v == View.VISIBLE }
+                    )
+                    pvRef[0] = this
+                }
+            }
+        )
+        if (overlay) {
+            Row(
+                Modifier.fillMaxWidth().background(Color(0x99000000)).padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onBack) { Text("←") }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        channel.name, color = Color.White, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold
+                    )
+                    if (list.size > 1) {
+                        Text(
+                            "${idx + 1} / ${list.size}", color = Color.LightGray,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+                if (list.size > 1) {
+                    TextButton(onClick = { step(-1) }) { Text("⏮") }
+                    TextButton(onClick = { step(1) }) { Text("⏭") }
+                }
+                TextButton(onClick = {
+                    val land = ctx.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    activity?.requestedOrientation =
+                        if (land) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                }) { Text("⟳") }
+            }
+        }
+        status?.let {
+            Column(
+                Modifier.align(Alignment.Center).padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(it, color = Color.White)
+                if (failed) {
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = {
+                        errCount[0] = 0
+                        failed = false
+                        status = null
+                        load(false)
+                    }) { Text("Tekrar dene") }
+                }
+            }
+        }
+    }
+}
