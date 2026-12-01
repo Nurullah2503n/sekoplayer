@@ -1,6 +1,7 @@
 @file:OptIn(
     androidx.media3.common.util.UnstableApi::class,
-    androidx.compose.material3.ExperimentalMaterial3Api::class
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class
 )
 
 package com.seko.player
@@ -18,11 +19,18 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,6 +49,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -69,6 +78,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 const val ALL = "Tümü"
@@ -245,24 +255,44 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
-    var group by remember { mutableStateOf(ALL) }
+    var selected by remember { mutableStateOf(ALL) }
+    var catsOpen by remember { mutableStateOf(true) }
+    var sidebar by remember { mutableStateOf(false) }
+    var menuFor by remember { mutableStateOf<Channel?>(null) }
+    val collapsed = remember { mutableStateListOf<String>() }
+    val wide = LocalConfiguration.current.screenWidthDp >= 600
     var last by remember { mutableStateOf(Store.last(ctx)) }
     var sourceCount by remember { mutableStateOf(Store.sources(ctx).size) }
 
     fun persist() = Store.save(ctx, channels.toList())
     fun toast(s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
 
-    val visible by remember {
+    // Kullanıcı kendi listesini ekleyince otomatik eklenen varsayılan liste gizlenir
+    val base by remember {
         derivedStateOf {
-            channels.filter { ch ->
-                (group == ALL || (group == FAV && ch.fav) || ch.group == group) &&
-                    (query.isBlank() || ch.name.contains(query, true) || ch.group.contains(query, true))
-            }.sortedByDescending { it.fav }
+            val hideDefault = channels.any { it.source != DEFAULT_LIST }
+            if (hideDefault) channels.filter { it.source != DEFAULT_LIST } else channels.toList()
         }
     }
-    val groups by remember {
-        derivedStateOf { channels.map { it.group }.filter { it.isNotBlank() }.distinct().sorted() }
+    val sections by remember {
+        derivedStateOf {
+            val q = query
+            orderedSections(
+                base.filter { q.isBlank() || it.name.contains(q, true) || it.group.contains(q, true) }
+            )
+        }
     }
+    val favs by remember { derivedStateOf { base.filter { it.fav } } }
+    val shown by remember {
+        derivedStateOf {
+            when (selected) {
+                ALL -> sections
+                FAV -> if (favs.isEmpty()) emptyList<Pair<String, List<Channel>>>() else listOf("FAVORİLER" to favs)
+                else -> sections.filter { it.first == selected }.ifEmpty { sections }
+            }
+        }
+    }
+    val flat by remember { derivedStateOf { shown.flatMap { it.second } } }
 
     LaunchedEffect(incoming) {
         incoming?.let {
@@ -273,7 +303,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
     }
 
     fun play(ch: Channel) {
-        val lst = if (visible.any { it.url == ch.url }) visible else listOf(ch)
+        val lst = if (flat.any { it.url == ch.url }) flat else listOf(ch)
         session = lst to lst.indexOfFirst { it.url == ch.url }.coerceAtLeast(0)
     }
 
@@ -378,109 +408,157 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
             onPlayed = { Store.setLast(ctx, it.url); last = it.url }
         )
     } else {
+        fun toggleFav(ch: Channel) {
+            val i = channels.indexOfFirst { it.url == ch.url }
+            if (i >= 0) {
+                channels[i] = ch.copy(fav = !ch.fav)
+                persist()
+            }
+        }
+
+        val lastCh = base.firstOrNull { it.url == last }
+        BackHandler(enabled = !wide && sidebar) { sidebar = false }
+
+        val sidebarUi: @Composable () -> Unit = {
+            Sidebar(
+                sections = sections,
+                favCount = favs.size,
+                total = base.size,
+                selected = selected,
+                catsOpen = catsOpen,
+                lastName = lastCh?.name,
+                canRefresh = sourceCount > 0,
+                refreshing = refreshing,
+                onSelect = { selected = it; if (!wide) sidebar = false },
+                onToggleCats = { catsOpen = !catsOpen },
+                onPlayLast = { lastCh?.let { play(it) }; if (!wide) sidebar = false },
+                onAdd = { showAdd = true; if (!wide) sidebar = false },
+                onRefresh = { refresh(); if (!wide) sidebar = false },
+                onClear = { confirmClear = true; if (!wide) sidebar = false }
+            )
+        }
+
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
                     title = { Text("Seko Player", fontWeight = FontWeight.Bold) },
+                    navigationIcon = {
+                        if (!wide) {
+                            TextButton(onClick = { sidebar = !sidebar }) { Text("☰", fontSize = 22.sp) }
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background
-                    ),
-                    actions = {
-                        if (sourceCount > 0) {
-                            TextButton(enabled = !refreshing, onClick = { refresh() }) { Text("Yenile") }
-                        }
-                        if (channels.isNotEmpty()) {
-                            TextButton(onClick = { confirmClear = true }) { Text("Temizle") }
-                        }
-                    }
+                    )
                 )
             },
             floatingActionButton = {
                 ExtendedFloatingActionButton(onClick = { showAdd = true }) { Text("+ M3U8 Ekle") }
             }
         ) { pad ->
-            Column(Modifier.padding(pad).fillMaxSize()) {
-                if (channels.isEmpty()) {
-                    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            if (busy) "Kanal listesi yükleniyor…" else "Henüz kanal yok.\n\"+ M3U8 Ekle\" ile bir yayın adresi ya da kanal listesi (.m3u / .m3u8) ekleyin.",
-                            color = Color.Gray
-                        )
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        label = { Text("Kanal ara") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        item {
-                            FilterChip(selected = group == ALL, onClick = { group = ALL }, label = { Text(ALL) })
-                        }
-                        if (channels.any { it.fav }) {
-                            item {
-                                FilterChip(selected = group == FAV, onClick = { group = FAV }, label = { Text(FAV) })
+            Box(Modifier.padding(pad).fillMaxSize()) {
+                Row(Modifier.fillMaxSize()) {
+                    if (wide) sidebarUi()
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        if (base.isEmpty()) {
+                            Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    if (busy) "Kanal listesi yükleniyor…"
+                                    else "Henüz kanal yok.\n\"+ M3U8 Ekle\" ile bir yayın adresi ya da kanal listesi (.m3u / .m3u8) ekleyin.",
+                                    color = Color.Gray
+                                )
                             }
-                        }
-                        items(groups) { g ->
-                            FilterChip(selected = group == g, onClick = { group = g }, label = { Text(g) })
-                        }
-                    }
-                    if (refreshing) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
-                    }
-                    val lastCh = if (query.isBlank()) channels.firstOrNull { it.url == last } else null
-                    if (lastCh != null) {
-                        Card(
-                            onClick = { play(lastCh) },
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                label = { Text("Kanal ara") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
                             )
-                        ) {
-                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("▶", style = MaterialTheme.typography.titleLarge)
-                                Spacer(Modifier.width(12.dp))
-                                Column {
-                                    Text("Son izlenen", style = MaterialTheme.typography.bodySmall)
+                            if (refreshing) {
+                                LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+                            }
+                            if (shown.isEmpty()) {
+                                Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                                     Text(
-                                        lastCh.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        fontWeight = FontWeight.Bold
+                                        if (selected == FAV) "Henüz favori kanal yok.\nBir kanala uzun basıp favorilere ekleyin."
+                                        else "Sonuç bulunamadı.",
+                                        color = Color.Gray
                                     )
                                 }
+                            } else {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(150.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    shown.forEach { (cat, list) ->
+                                        val open = cat !in collapsed
+                                        item(key = "h_$cat", span = { GridItemSpan(maxLineSpan) }) {
+                                            SectionHeader(cat, list.size, open) {
+                                                if (open) collapsed.add(cat) else collapsed.remove(cat)
+                                            }
+                                        }
+                                        if (open) {
+                                            gridItems(list, key = { it.url }) { ch ->
+                                                ChannelTile(
+                                                    ch = ch,
+                                                    onClick = { play(ch) },
+                                                    onLong = { menuFor = ch }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    item(key = "footer", span = { GridItemSpan(maxLineSpan) }) {
+                                        Spacer(Modifier.height(88.dp))
+                                    }
+                                }
                             }
                         }
                     }
-                    LazyColumn(Modifier.fillMaxSize()) {
-                        items(visible, key = { it.url }) { ch ->
-                            ChannelCard(
-                                ch = ch,
-                                onClick = { play(ch) },
-                                onFav = {
-                                    val i = channels.indexOfFirst { it.url == ch.url }
-                                    if (i >= 0) {
-                                        channels[i] = ch.copy(fav = !ch.fav)
-                                        persist()
-                                    }
-                                },
-                                onDelete = {
-                                    channels.removeAll { it.url == ch.url }
-                                    persist()
-                                }
-                            )
-                        }
-                        item { Spacer(Modifier.height(88.dp)) }
+                }
+                if (!wide && sidebar) {
+                    Row(Modifier.fillMaxSize()) {
+                        sidebarUi()
+                        Box(
+                            Modifier.weight(1f).fillMaxHeight()
+                                .background(Color(0x99000000))
+                                .clickable { sidebar = false }
+                        )
                     }
                 }
             }
+        }
+
+        menuFor?.let { ch ->
+            AlertDialog(
+                onDismissRequest = { menuFor = null },
+                title = { Text(ch.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                text = {
+                    Text(
+                        if (ch.group.isNotBlank()) ch.group else ch.url,
+                        color = Color.Gray, maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { toggleFav(ch); menuFor = null }) {
+                        Text(if (ch.fav) "Favoriden çıkar" else "Favorilere ekle")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            channels.removeAll { it.url == ch.url }
+                            persist()
+                            menuFor = null
+                        }) { Text("Sil") }
+                        TextButton(onClick = { menuFor = null }) { Text("Vazgeç") }
+                    }
+                }
+            )
         }
 
         if (showAdd) {
@@ -504,7 +582,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Kanal listesi (çok kanallı .m3u) girerseniz içindeki tüm kanallar eklenir ve liste adresi \"Yenile\" için kaydedilir.",
+                            "Kanal listesi (çok kanallı .m3u) girerseniz içindeki tüm kanallar kategorilere ayrılarak eklenir ve liste adresi \"Yenile\" için kaydedilir.",
                             style = MaterialTheme.typography.bodySmall, color = Color.Gray
                         )
                     }
@@ -530,7 +608,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                         Store.setSources(ctx, emptyList())
                         sourceCount = 0
                         Store.setSeeded(ctx)
-                        group = ALL
+                        selected = ALL
                         confirmClear = false
                     }) { Text("Sil") }
                 },
@@ -540,57 +618,221 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
     }
 }
 
+/** Kanalları sabit kategori sırasına göre ULUSAL, HABER, BELGESEL, SİNEMA, SPOR, ÇOCUK... diye ayırır. */
+object Categorizer {
+    val FIXED = listOf("ULUSAL", "HABER", "BELGESEL", "SİNEMA", "SPOR", "ÇOCUK", "MÜZİK", "DİNİ", "YEREL")
+    const val OTHER = "DİĞER"
+    private val memo = HashMap<String, String>()
+    private val tr = Locale.forLanguageTag("tr")
+
+    private fun fold(s: String): String = s.lowercase(Locale.ROOT)
+        .replace("i\u0307", "i").replace('ı', 'i').replace('ç', 'c')
+        .replace('ş', 's').replace('ğ', 'g').replace('ü', 'u').replace('ö', 'o')
+
+    private val rules = listOf(
+        "SPOR" to Regex("spor|sport|eurosport|futbol|football|soccer|nba"),
+        "HABER" to Regex("haber|news|cnn|ntv|sozcu|halk tv|tele ?1|ulke tv|bloomberg|24 tv|tgrt"),
+        "ÇOCUK" to Regex("\\bkids?\\b|cocuk|child|animation|cartoon|minika|baby|disney|nickelodeon|nick jr|duck ?tv|cbeebies|junior"),
+        "BELGESEL" to Regex("belgesel|documentar|docu|science|bilim|nature|history|tarih|education|egitim|culture|kultur|travel|discovery|nat geo|national geographic|animal planet"),
+        "SİNEMA" to Regex("sinema|cinema|movie|film|dizi|series|yesilcam"),
+        "MÜZİK" to Regex("muzik|music|mtv|kral|power ?turk|power tv|number ?1|dream|radyo|radio"),
+        "DİNİ" to Regex("dini|religi|islam|diyanet|semerkand|mekke|medine|kuran|lalegul|hilal|ehlibeyt"),
+        "YEREL" to Regex("yerel|local|regional|bolge")
+    )
+    private val general = Regex("ulusal|national|general|entertainment|eglence|lifestyle|yasam|comedy|family|aile|genel")
+    private val nationalNames = Regex("\\b(trt ?1|atv|kanal d|show tv|star tv|tv ?8|now|fox|kanal ?7|teve ?2|beyaz tv|tv ?100)\\b")
+    private val unknownGroups = setOf("", "undefined", "other", "diger", "none", "unknown")
+
+    fun of(ch: Channel): String {
+        val key = ch.url + "|" + ch.group + "|" + ch.name
+        memo[key]?.let { return it }
+        val r = compute(ch)
+        memo[key] = r
+        return r
+    }
+
+    private fun compute(ch: Channel): String {
+        val g = fold(ch.group)
+        val n = fold(ch.name)
+        for (t in listOf(g, n)) {
+            if (t.isBlank()) continue
+            for ((cat, re) in rules) {
+                if (re.containsMatchIn(t)) return cat
+            }
+        }
+        if (general.containsMatchIn(g)) return "ULUSAL"
+        if (nationalNames.containsMatchIn(n)) return "ULUSAL"
+        if (g.trim() !in unknownGroups) return ch.group.trim().uppercase(tr)
+        return OTHER
+    }
+}
+
+fun orderedSections(list: List<Channel>): List<Pair<String, List<Channel>>> {
+    val map = list.groupBy { Categorizer.of(it) }
+    val out = mutableListOf<Pair<String, List<Channel>>>()
+    Categorizer.FIXED.forEach { c ->
+        map[c]?.let { out += c to it.sortedByDescending { x -> x.fav } }
+    }
+    map.keys.filter { it !in Categorizer.FIXED && it != Categorizer.OTHER }.sorted().forEach { c ->
+        out += c to map.getValue(c).sortedByDescending { x -> x.fav }
+    }
+    map[Categorizer.OTHER]?.let { out += Categorizer.OTHER to it.sortedByDescending { x -> x.fav } }
+    return out
+}
+
 @Composable
-fun Logo(ch: Channel) {
-    var ok by remember(ch.logo) { mutableStateOf(false) }
-    Box(
-        Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)).background(Color(0xFF2B2B3D)),
-        contentAlignment = Alignment.Center
+fun SectionHeader(title: String, count: Int, open: Boolean, onToggle: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp)
+            .clip(shape)
+            .border(
+                if (focused) 2.dp else 0.dp,
+                if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                shape
+            )
+            .onFocusChanged { focused = it.hasFocus }
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (!ok) {
-            Text(
-                ch.name.trim().take(1).uppercase(),
-                fontWeight = FontWeight.Bold, color = Color.White
-            )
-        }
-        if (ch.logo.startsWith("http")) {
-            AsyncImage(
-                model = ch.logo,
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().padding(4.dp),
-                onSuccess = { ok = true }
-            )
-        }
+        Text(if (open) "▾" else "▸", color = MaterialTheme.colorScheme.primary, fontSize = 20.sp)
+        Spacer(Modifier.width(10.dp))
+        Text(title, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Color.White)
+        Spacer(Modifier.width(8.dp))
+        Text("$count", color = Color.Gray)
     }
 }
 
 @Composable
-fun ChannelCard(ch: Channel, onClick: () -> Unit, onFav: () -> Unit, onDelete: () -> Unit) {
+fun ChannelTile(ch: Channel, onClick: () -> Unit, onLong: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
-            .onFocusChanged { focused = it.hasFocus },
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-        border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
+    var ok by remember(ch.logo) { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        Modifier.padding(6.dp).clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(
+                if (focused) 2.dp else 0.dp,
+                if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                shape
+            )
+            .onFocusChanged { focused = it.hasFocus }
+            .combinedClickable(onClick = onClick, onLongClick = onLong)
     ) {
-        Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Logo(ch)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(ch.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(Color(0xFF2B2B3D)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (!ok) {
                 Text(
-                    if (ch.group.isNotBlank()) ch.group else ch.url,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    color = Color.Gray, style = MaterialTheme.typography.bodySmall
+                    ch.name.trim().take(1).uppercase(),
+                    fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Color.White
                 )
             }
-            TextButton(onClick = onFav) { Text(if (ch.fav) "★" else "☆") }
-            TextButton(onClick = onDelete) { Text("✕") }
+            if (ch.logo.startsWith("http")) {
+                AsyncImage(
+                    model = ch.logo,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().padding(10.dp),
+                    onSuccess = { ok = true }
+                )
+            }
+            if (ch.fav) {
+                Text(
+                    "★", color = Color(0xFFFFD54F),
+                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                )
+            }
         }
+        Text(
+            ch.name, maxLines = 2, minLines = 2, overflow = TextOverflow.Ellipsis,
+            fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+        )
+    }
+}
+
+@Composable
+fun NavItem(label: String, count: Int?, active: Boolean, bold: Boolean = false, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)
+            .clip(shape)
+            .background(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .border(
+                if (focused) 2.dp else 0.dp,
+                if (focused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                shape
+            )
+            .onFocusChanged { focused = it.hasFocus }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontWeight = if (active || bold) FontWeight.Bold else FontWeight.Normal,
+            color = Color.White
+        )
+        if (count != null) Text("$count", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+fun Sidebar(
+    sections: List<Pair<String, List<Channel>>>,
+    favCount: Int,
+    total: Int,
+    selected: String,
+    catsOpen: Boolean,
+    lastName: String?,
+    canRefresh: Boolean,
+    refreshing: Boolean,
+    onSelect: (String) -> Unit,
+    onToggleCats: () -> Unit,
+    onPlayLast: () -> Unit,
+    onAdd: () -> Unit,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit
+) {
+    LazyColumn(
+        Modifier.fillMaxHeight().width(240.dp).background(Color(0xFF12121B)).padding(vertical = 8.dp)
+    ) {
+        item {
+            Text(
+                "SEKO PLAYER", color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Black, fontSize = 18.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+            )
+        }
+        item { NavItem("Tümü", total, selected == ALL) { onSelect(ALL) } }
+        item { NavItem("★ Favoriler", favCount, selected == FAV) { onSelect(FAV) } }
+        if (lastName != null) {
+            item { NavItem("▶ $lastName", null, false, onClick = onPlayLast) }
+        }
+        item {
+            NavItem(
+                (if (catsOpen) "▾  " else "▸  ") + "KATEGORİLER", null, false,
+                bold = true, onClick = onToggleCats
+            )
+        }
+        if (catsOpen) {
+            items(sections, key = { it.first }) { sec ->
+                NavItem("      ${sec.first}", sec.second.size, selected == sec.first) { onSelect(sec.first) }
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+        item { NavItem("+  Liste / yayın ekle", null, false, onClick = onAdd) }
+        if (canRefresh) {
+            item {
+                NavItem(if (refreshing) "Yenileniyor…" else "⟳  Listeleri yenile", null, false, onClick = onRefresh)
+            }
+        }
+        item { NavItem("Temizle", null, false, onClick = onClear) }
     }
 }
 

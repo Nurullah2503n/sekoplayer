@@ -1,4 +1,4 @@
-# Seko Player v1.2
+# Seko Player v1.5
 
 Kendi M3U8 / M3U bağlantılarınızı ekleyip oynatabileceğiniz Android oynatıcı (Kotlin, Jetpack Compose, Media3).
 
@@ -13,3 +13,9 @@ APK için GitHub Actions kullanın: dosyaları depoya yükleyin, Actions > Build
 - Rakam tuşları: kanal numarası girin (örn. 1 2), 2 saniye sonra o kanala geçer
 - Sol ok veya Menü: kanal listesi (OK ile seç, Geri ile kapat)
 - OK: bilgi çubuğunu aç/kapat, Oynat/Duraklat tuşları çalışır, Geri: çıkış
+
+## Katalog görünümü (v1.5)
+- Solda menü: Tümü, Favoriler, Son izlenen, açılır/kapanır KATEGORİLER (ULUSAL, HABER, BELGESEL, SİNEMA, SPOR, ÇOCUK, MÜZİK, DİNİ, YEREL, DİĞER)
+- Sağda kanal kataloğu: her kategori açılır/kapanır bölüm, kanallar logolu kartlar
+- Kendi listenizi eklediğinizde otomatik eklenen varsayılan liste gizlenir
+- Kanala uzun basın (TV'de OK'a uzun basın): favori / sil
