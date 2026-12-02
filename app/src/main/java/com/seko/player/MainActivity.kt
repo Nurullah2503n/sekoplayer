@@ -18,7 +18,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -42,7 +45,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -78,13 +84,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 const val UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 const val ALL = "Tümü"
 const val FAV = "★ Favoriler"
 const val MAX_RETRY = 6
-const val DEFAULT_LIST = "https://nk-list.serkangoldmusic.workers.dev/"
+const val DEFAULT_LIST = "https://iptv-org.github.io/iptv/countries/tr.m3u"
 
 data class Channel(
     val name: String,
@@ -202,7 +211,7 @@ suspend fun fetchText(url: String): String = withContext(Dispatchers.IO) {
         c.inputStream.bufferedReader().use { r ->
             val buf = CharArray(8192)
             val sb = StringBuilder()
-            while (sb.length < 6_000_000) {
+            while (sb.length < 12_000_000) {
                 val n = r.read(buf)
                 if (n < 0) break
                 sb.append(buf, 0, n)
@@ -222,13 +231,13 @@ class MainActivity : ComponentActivity() {
         incoming = intent?.dataString
         setContent {
             val scheme = darkColorScheme(
-                primary = Color(0xFF9D8CFF),
-                onPrimary = Color(0xFF1A1030),
-                primaryContainer = Color(0xFF3A2F7A),
+                primary = Color(0xFFFF4B4B),
+                onPrimary = Color(0xFF2A0404),
+                primaryContainer = Color(0xFF6A1214),
                 onPrimaryContainer = Color.White,
-                background = Color(0xFF0F0F17),
-                surface = Color(0xFF14141D),
-                surfaceVariant = Color(0xFF1E1E2B)
+                background = Color(0xFF0B0B0C),
+                surface = Color(0xFF121214),
+                surfaceVariant = Color(0xFF1E1E21)
             )
             MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -255,6 +264,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var screen by remember { mutableStateOf("home") }
     var selected by remember { mutableStateOf(ALL) }
     var catsOpen by remember { mutableStateOf(true) }
     var sidebar by remember { mutableStateOf(false) }
@@ -268,17 +278,28 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
     fun toast(s: String) = Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show()
 
     // Kullanıcı kendi listesini ekleyince otomatik eklenen varsayılan liste gizlenir
-    val base by remember {
+    val all by remember {
         derivedStateOf {
             val hideDefault = channels.any { it.source != DEFAULT_LIST }
             if (hideDefault) channels.filter { it.source != DEFAULT_LIST } else channels.toList()
+        }
+    }
+    val base by remember {
+        derivedStateOf {
+            when (screen) {
+                "movies" -> all.filter { kindOf(it) == 1 }
+                "series" -> all.filter { kindOf(it) == 2 }
+                "favs" -> all.filter { it.fav }
+                else -> all.filter { kindOf(it) == 0 }
+            }
         }
     }
     val sections by remember {
         derivedStateOf {
             val q = query
             orderedSections(
-                base.filter { q.isBlank() || it.name.contains(q, true) || it.group.contains(q, true) }
+                base.filter { q.isBlank() || it.name.contains(q, true) || it.group.contains(q, true) },
+                screen == "movies" || screen == "series"
             )
         }
     }
@@ -352,8 +373,8 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
         }
     }
 
-    fun refresh() {
-        val srcs = Store.sources(ctx)
+    fun refresh(only: String? = null) {
+        val srcs = if (only != null) listOf(only) else Store.sources(ctx)
         if (srcs.isEmpty()) {
             toast("Yenilenecek kayıtlı liste yok")
             return
@@ -394,6 +415,21 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
         }
     }
 
+    fun goHome() {
+        screen = "home"
+        selected = ALL
+        query = ""
+        sidebar = false
+    }
+
+    fun deleteSource(u: String) {
+        channels.removeAll { it.source == u }
+        persist()
+        Store.setSources(ctx, Store.sources(ctx) - u)
+        sourceCount = Store.sources(ctx).size
+        if (u == DEFAULT_LIST) Store.setSeeded(ctx)
+    }
+
     // İlk açılışta varsayılan listeyi otomatik ekle (başarılı olana kadar her açılışta dener)
     LaunchedEffect(Unit) {
         if (!Store.seeded(ctx) && channels.isEmpty()) submit("", DEFAULT_LIST)
@@ -416,7 +452,8 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
             }
         }
 
-        val lastCh = base.firstOrNull { it.url == last }
+        val lastCh = all.firstOrNull { it.url == last }
+        BackHandler(enabled = screen != "home") { goHome() }
         BackHandler(enabled = !wide && sidebar) { sidebar = false }
 
         val sidebarUi: @Composable () -> Unit = {
@@ -438,11 +475,51 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
             )
         }
 
+        if (screen == "home") {
+            val cnt = remember(all) {
+                intArrayOf(
+                    all.count { kindOf(it) == 0 }, all.count { kindOf(it) == 1 },
+                    all.count { kindOf(it) == 2 }, all.count { it.fav }
+                )
+            }
+            HomeScreen(
+                liveN = cnt[0], movieN = cnt[1], seriesN = cnt[2], favN = cnt[3],
+                listN = sourceCount,
+                lastName = lastCh?.name,
+                onLast = { lastCh?.let { play(it) } },
+                onOpen = { screen = it; selected = ALL; query = "" },
+                onAdd = { showAdd = true }
+            )
+        } else if (screen == "playlists") {
+            val srcs = remember(sourceCount) { Store.sources(ctx) }
+            PlaylistsScreen(
+                sources = srcs,
+                counts = srcs.associateWith { sx -> channels.count { it.source == sx } },
+                singleCount = channels.count { it.source.isBlank() },
+                defaultHidden = channels.any { it.source != DEFAULT_LIST },
+                refreshing = refreshing,
+                onBack = { goHome() },
+                onRefresh = { refresh(it) },
+                onDelete = { deleteSource(it) },
+                onAdd = { showAdd = true }
+            )
+        } else {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
-                    title = { Text("Seko Player", fontWeight = FontWeight.Bold) },
+                    title = {
+                        Text(
+                            when (screen) {
+                                "movies" -> "Filmler"
+                                "series" -> "Diziler"
+                                "favs" -> "Favoriler"
+                                else -> "Canlı TV"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    actions = { TextButton(onClick = { goHome() }) { Text("⌂ Ana sayfa") } },
                     navigationIcon = {
                         if (!wide) {
                             TextButton(onClick = { sidebar = !sidebar }) { Text("☰", fontSize = 22.sp) }
@@ -465,6 +542,7 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                             Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
                                 Text(
                                     if (busy) "Kanal listesi yükleniyor…"
+                                    else if (all.isNotEmpty()) "Bu bölümde içerik yok.\nListenizde bu türde içerik bulunmuyor."
                                     else "Henüz kanal yok.\n\"+ M3U8 Ekle\" ile bir yayın adresi ya da kanal listesi (.m3u / .m3u8) ekleyin.",
                                     color = Color.Gray
                                 )
@@ -533,6 +611,8 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
             }
         }
 
+        }
+
         menuFor?.let { ch ->
             AlertDialog(
                 onDismissRequest = { menuFor = null },
@@ -564,16 +644,41 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
         if (showAdd) {
             var name by remember { mutableStateOf("") }
             var url by remember { mutableStateOf("") }
+            var xt by remember { mutableStateOf(false) }
+            var server by remember { mutableStateOf("") }
+            var user by remember { mutableStateOf("") }
+            var pass by remember { mutableStateOf("") }
             AlertDialog(
                 onDismissRequest = { if (!busy) showAdd = false },
-                title = { Text("Yayın / liste ekle") },
+                title = { Text(if (xt) "Xtream girişi" else "Yayın / liste ekle") },
                 text = {
-                    Column {
-                        OutlinedTextField(
-                            value = url, onValueChange = { url = it },
-                            label = { Text("M3U8 / M3U / yayın bağlantısı") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        if (xt) {
+                            OutlinedTextField(
+                                value = server, onValueChange = { server = it },
+                                label = { Text("Sunucu (http://alanadi:port)") },
+                                singleLine = true, modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = user, onValueChange = { user = it },
+                                label = { Text("Kullanıcı adı") },
+                                singleLine = true, modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = pass, onValueChange = { pass = it },
+                                label = { Text("Şifre") }, singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value = url, onValueChange = { url = it },
+                                label = { Text("M3U8 / M3U / yayın bağlantısı") },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = name, onValueChange = { name = it },
@@ -582,14 +687,32 @@ fun SekoApp(incoming: String?, onConsumed: () -> Unit) {
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Kanal listesi (çok kanallı .m3u) girerseniz içindeki tüm kanallar kategorilere ayrılarak eklenir ve liste adresi \"Yenile\" için kaydedilir.",
+                            "Çok kanallı liste girerseniz içindeki tüm içerik kategorilere ayrılarak eklenir ve adres \"Yenile\" için kaydedilir.",
                             style = MaterialTheme.typography.bodySmall, color = Color.Gray
                         )
+                        TextButton(onClick = { xt = !xt }) {
+                            Text(if (xt) "M3U adresi ile ekle" else "Xtream kodu ile ekle")
+                        }
                     }
                 },
                 confirmButton = {
                     if (busy) CircularProgressIndicator(Modifier.padding(8.dp))
-                    else TextButton(onClick = { submit(name, url) }) { Text("Ekle") }
+                    else TextButton(onClick = {
+                        if (xt) {
+                            if (server.isBlank() || user.isBlank() || pass.isBlank()) {
+                                toast("Tüm alanları doldurun")
+                            } else {
+                                val sv = server.trim().trimEnd('/')
+                                    .let { if (it.startsWith("http")) it else "http://$it" }
+                                val q = "username=" + URLEncoder.encode(user.trim(), "UTF-8") +
+                                    "&password=" + URLEncoder.encode(pass.trim(), "UTF-8") +
+                                    "&type=m3u_plus&output=ts"
+                                submit(name, "$sv/get.php?$q")
+                            }
+                        } else {
+                            submit(name, url)
+                        }
+                    }) { Text("Ekle") }
                 },
                 dismissButton = {
                     TextButton(enabled = !busy, onClick = { showAdd = false }) { Text("Vazgeç") }
@@ -667,7 +790,28 @@ object Categorizer {
     }
 }
 
-fun orderedSections(list: List<Channel>): List<Pair<String, List<Channel>>> {
+/** 0 = canlı, 1 = film, 2 = dizi */
+fun kindOf(ch: Channel): Int {
+    val u = ch.url.lowercase(Locale.ROOT)
+    if (u.contains("/series/")) return 2
+    if (u.contains("/movie/")) return 1
+    val path = u.substringBefore('?')
+    val vodExt = path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".avi") || path.endsWith(".mov")
+    if (vodExt) {
+        val g = ch.group.lowercase(Locale.ROOT)
+        if (g.contains("series") || g.contains("dizi")) return 2
+        if (g.contains("movie") || g.contains("film") || g.contains("sinema")) return 1
+    }
+    return 0
+}
+
+fun orderedSections(list: List<Channel>, vod: Boolean = false): List<Pair<String, List<Channel>>> {
+    if (vod) {
+        val m = list.groupBy {
+            it.group.trim().ifBlank { Categorizer.OTHER }.uppercase(Locale.forLanguageTag("tr"))
+        }
+        return m.keys.sorted().map { it to m.getValue(it) }
+    }
     val map = list.groupBy { Categorizer.of(it) }
     val out = mutableListOf<Pair<String, List<Channel>>>()
     Categorizer.FIXED.forEach { c ->
@@ -722,7 +866,7 @@ fun ChannelTile(ch: Channel, onClick: () -> Unit, onLong: () -> Unit) {
             .combinedClickable(onClick = onClick, onLongClick = onLong)
     ) {
         Box(
-            Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(Color(0xFF2B2B3D)),
+            Modifier.fillMaxWidth().aspectRatio(16f / 10f).background(Color(0xFF2A2A2E)),
             contentAlignment = Alignment.Center
         ) {
             if (!ok) {
@@ -800,11 +944,11 @@ fun Sidebar(
     onClear: () -> Unit
 ) {
     LazyColumn(
-        Modifier.fillMaxHeight().width(240.dp).background(Color(0xFF12121B)).padding(vertical = 8.dp)
+        Modifier.fillMaxHeight().width(240.dp).background(Color(0xFF111113)).padding(vertical = 8.dp)
     ) {
         item {
             Text(
-                "SEKO PLAYER", color = MaterialTheme.colorScheme.primary,
+                "TURK IPTV PLAYER", color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Black, fontSize = 18.sp,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
             )
@@ -836,6 +980,220 @@ fun Sidebar(
     }
 }
 
+@Composable
+fun HomeTile(
+    emoji: String, title: String, subtitle: String, c1: Color, c2: Color,
+    modifier: Modifier = Modifier, onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(20.dp)
+    Box(
+        modifier.padding(6.dp).clip(shape)
+            .background(Brush.linearGradient(listOf(c1, c2)))
+            .border(
+                if (focused) 3.dp else 0.dp,
+                if (focused) Color.White else Color.Transparent,
+                shape
+            )
+            .onFocusChanged { focused = it.hasFocus }
+            .clickable(onClick = onClick)
+            .padding(18.dp)
+    ) {
+        Column(Modifier.align(Alignment.CenterStart)) {
+            Text(emoji, fontSize = 38.sp)
+            Spacer(Modifier.height(8.dp))
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 20.sp, color = Color.White)
+            Text(subtitle, color = Color(0xCCFFFFFF), fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+fun HomeScreen(
+    liveN: Int, movieN: Int, seriesN: Int, favN: Int, listN: Int,
+    lastName: String?,
+    onLast: () -> Unit,
+    onOpen: (String) -> Unit,
+    onAdd: () -> Unit
+) {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(15000)
+        }
+    }
+    val tr = remember { Locale.forLanguageTag("tr") }
+    val timeStr = remember(now / 60000) { SimpleDateFormat("HH:mm", tr).format(Date(now)) }
+    val dateStr = remember(now / 3600000) { SimpleDateFormat("d MMMM yyyy, EEEE", tr).format(Date(now)) }
+
+    Column(
+        Modifier.fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF241012), Color(0xFF080808))))
+            .padding(16.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Image(
+                painter = painterResource(R.drawable.logo),
+                contentDescription = null,
+                modifier = Modifier.size(60.dp).clip(RoundedCornerShape(12.dp))
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                "TURK IPTV PLAYER", color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Black, fontSize = 22.sp
+            )
+            Spacer(Modifier.weight(1f))
+            Column(horizontalAlignment = Alignment.End) {
+                Text(timeStr, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 26.sp)
+                Text(dateStr, color = Color.Gray, fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(180.dp),
+            modifier = Modifier.weight(1f).fillMaxWidth()
+        ) {
+            if (lastName != null) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    var f by remember { mutableStateOf(false) }
+                    val sh = RoundedCornerShape(16.dp)
+                    Row(
+                        Modifier.fillMaxWidth().padding(6.dp).clip(sh)
+                            .background(Color(0xFF6A1214))
+                            .border(
+                                if (f) 3.dp else 0.dp,
+                                if (f) Color.White else Color.Transparent, sh
+                            )
+                            .onFocusChanged { f = it.hasFocus }
+                            .clickable(onClick = onLast)
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("▶", fontSize = 26.sp, color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(14.dp))
+                        Column {
+                            Text("Kaldığın yerden devam et", color = Color.LightGray, fontSize = 12.sp)
+                            Text(
+                                lastName, color = Color.White, fontWeight = FontWeight.Bold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+            item {
+                HomeTile("📺", "CANLI TV", "$liveN kanal", Color(0xFFE53935), Color(0xFF7F0F10), Modifier.height(140.dp)) { onOpen("live") }
+            }
+            item {
+                HomeTile("🎬", "FİLMLER", "$movieN film", Color(0xFFFB8C00), Color(0xFF8A4B00), Modifier.height(140.dp)) { onOpen("movies") }
+            }
+            item {
+                HomeTile("🍿", "DİZİLER", "$seriesN bölüm", Color(0xFF8E24AA), Color(0xFF4A148C), Modifier.height(140.dp)) { onOpen("series") }
+            }
+            item {
+                HomeTile("★", "FAVORİLER", "$favN favori", Color(0xFFFFB300), Color(0xFF8A6100), Modifier.height(140.dp)) { onOpen("favs") }
+            }
+            item {
+                HomeTile("📋", "LİSTELERİM", "$listN liste", Color(0xFF1E88E5), Color(0xFF0D3C75), Modifier.height(140.dp)) { onOpen("playlists") }
+            }
+            item {
+                HomeTile("➕", "LİSTE EKLE", "M3U / Xtream", Color(0xFF455A64), Color(0xFF263238), Modifier.height(140.dp)) { onAdd() }
+            }
+        }
+    }
+}
+
+@Composable
+fun PlaylistsScreen(
+    sources: List<String>,
+    counts: Map<String, Int>,
+    singleCount: Int,
+    defaultHidden: Boolean,
+    refreshing: Boolean,
+    onBack: () -> Unit,
+    onRefresh: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    onAdd: () -> Unit
+) {
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Listelerim", fontWeight = FontWeight.Bold) },
+                navigationIcon = { TextButton(onClick = onBack) { Text("←", fontSize = 22.sp) } },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(onClick = onAdd) { Text("+ Liste ekle") }
+        }
+    ) { pad ->
+        LazyColumn(Modifier.padding(pad).fillMaxSize().padding(horizontal = 12.dp)) {
+            if (sources.isEmpty() && singleCount == 0) {
+                item {
+                    Text(
+                        "Henüz liste yok.\n\"+ Liste ekle\" ile M3U adresi ya da Xtream bilgilerinizi girin.",
+                        color = Color.Gray, modifier = Modifier.padding(24.dp)
+                    )
+                }
+            }
+            items(sources, key = { it }) { src ->
+                val isDefault = src == DEFAULT_LIST
+                val host = try { URL(src).host } catch (e: Exception) { src }
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Text(
+                            if (isDefault) "Varsayılan liste (iptv-org · Türkiye)" else host,
+                            fontWeight = FontWeight.Bold, color = Color.White,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            src.substringBefore('?'), color = Color.Gray, fontSize = 12.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            "${counts[src] ?: 0} içerik" +
+                                if (isDefault && defaultHidden) " · gizli (kendi listeniz var)" else "",
+                            color = MaterialTheme.colorScheme.primary, fontSize = 13.sp
+                        )
+                        Row {
+                            TextButton(enabled = !refreshing, onClick = { onRefresh(src) }) {
+                                Text(if (refreshing) "Yenileniyor…" else "⟳ Yenile")
+                            }
+                            TextButton(onClick = { onDelete(src) }) { Text("Sil") }
+                        }
+                    }
+                }
+            }
+            if (singleCount > 0) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(Modifier.padding(14.dp)) {
+                            Text("Tek tek eklenen yayınlar", fontWeight = FontWeight.Bold, color = Color.White)
+                            Text(
+                                "$singleCount yayın · silmek için kanala uzun basın",
+                                color = MaterialTheme.colorScheme.primary, fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(88.dp)) }
+        }
+    }
+}
+
 fun digitOf(k: Key): Int = when (k) {
     Key.Zero, Key.NumPad0 -> 0
     Key.One, Key.NumPad1 -> 1
@@ -860,7 +1218,7 @@ fun PanelRow(num: Int, ch: Channel, current: Boolean, modifier: Modifier, onClic
             .onFocusChanged { focused = it.hasFocus },
         shape = RoundedCornerShape(10.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (current) MaterialTheme.colorScheme.primaryContainer else Color(0xFF1E1E2B)
+            containerColor = if (current) MaterialTheme.colorScheme.primaryContainer else Color(0xFF1E1E21)
         ),
         border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null
     ) {
@@ -1121,7 +1479,7 @@ fun PlayerScreen(
             val listState = rememberLazyListState(initialFirstVisibleItemIndex = maxOf(0, idx - 2))
             Column(
                 Modifier.align(Alignment.CenterStart).fillMaxHeight().width(340.dp)
-                    .background(Color(0xE6101018))
+                    .background(Color(0xE6111113))
             ) {
                 Text(
                     "Kanallar", color = Color.White, fontWeight = FontWeight.Bold,

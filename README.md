@@ -1,4 +1,4 @@
-# Seko Player v1.5
+# Turk IPTV Player v1.5
 
 Kendi M3U8 / M3U bağlantılarınızı ekleyip oynatabileceğiniz Android oynatıcı (Kotlin, Jetpack Compose, Media3).
 
@@ -19,3 +19,8 @@ APK için GitHub Actions kullanın: dosyaları depoya yükleyin, Actions > Build
 - Sağda kanal kataloğu: her kategori açılır/kapanır bölüm, kanallar logolu kartlar
 - Kendi listenizi eklediğinizde otomatik eklenen varsayılan liste gizlenir
 - Kanala uzun basın (TV'de OK'a uzun basın): favori / sil
+
+## Ana ekran (v1.6)
+Canlı TV, Filmler, Diziler, Favoriler, Listelerim ve Liste ekle kutuları; saat/tarih; "kaldığın yerden devam et".
+Listelerim ekranında her liste ayrı yenilenir/silinir. Xtream kodu (sunucu, kullanıcı, şifre) ile giriş desteklenir;
+Xtream listelerindeki /movie/ ve /series/ içerikleri Filmler ve Diziler bölümüne ayrılır.
